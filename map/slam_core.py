@@ -419,7 +419,8 @@ class SLAM:
                                  map_write_max_range_m: Optional[float] = None,
                                  robot_pose: Optional[Tuple[float, float, float]] = None,
                                  floor_mask: Optional[np.ndarray] = None,
-                                 strong_obstacle_height_m: float = 0.30):
+                                 strong_obstacle_height_m: float = 0.30,
+                                 occupied_confidence: float = 0.30):
         """
         Обновление карты препятствий из карты глубины (Depth-Anything-V2).
 
@@ -448,16 +449,19 @@ class SLAM:
                          по текущей позе сдвигает облако на пройденный путь.
                          None = текущая поза (для совместимости со старыми
                          вызовами, где кадр обрабатывался синхронно).
-            floor_mask: H×W bool маска пола (SegFormer) или None. Если задана —
-                         препятствия считаются СЛИЯНИЕМ seg+depth по контракту
-                         floor_fusion (НЕ floor И приподнято над плоскостью пола;
-                         весь кадр; объект в цвет пола ловится strong-клаузой).
-                         Если плоскость пола подогнать нельзя (мало floor-пикселей:
-                         стена в упор, промах seg) ИЛИ floor_mask=None — ОТКАТ на
-                         legacy height-filter (нижняя половина кадра), НИКОГДА не
-                         «нет препятствий».
+            floor_mask: H×W bool маска пола (SegFormer) или None. Если задана И
+                         плоскость по floor-пикселям подогналась → СЛИЯНИЕ seg+depth
+                         (НЕ floor И приподнято над плоскостью; весь кадр; цвет-пола
+                         ловится strong-клаузой). Иначе (маски нет / плоскость не
+                         подогналась) → ОТКАТ на legacy height-filter по
+                         mount-геометрии, НИКОГДА не «нет препятствий».
             strong_obstacle_height_m: порог strong-клаузы fusion (объект выше —
                          препятствие даже если seg назвал его полом).
+            occupied_confidence: уверенность записи occupied-точки в карту
+                         (log-odds). По умолчанию 0.30 — одна точка ниже порога
+                         раздувания (65), клетка занята лишь при подтверждении
+                         2+ кадрами (фильтр шума монокуляра). Реактивный слой не
+                         затронут (он по возвращаемому облаку, не по карте).
         """
         if depth_map is None or depth_map.size == 0:
             return np.zeros((0, 3), dtype=np.float32)
@@ -500,6 +504,12 @@ class SLAM:
                 strong_obstacle_height_m=strong_obstacle_height_m,
             )
         # Откат на legacy, если маски нет ИЛИ плоскость не подогналась (None).
+        # Наивный height-filter по mount-геометрии. С серво ≈ горизонтально
+        # (tilt-серво 28°, CAMERA_MOUNT_TILT_RAD=0 фактически верен) пол
+        # проецируется в высоту ≈0 или слегка отрицательную → НЕ помечается;
+        # остаточные дальние фантомы режутся map_write_max_range_m (2 м) и
+        # подтверждением 2+ кадрами (occupied_confidence=0.30). НИКОГДА не «нет
+        # препятствий» — это самый момент, когда препятствие важнее всего.
         if obstacles is None:
             obstacles = filter_obstacles_by_height(
                 points, min_height_m=min_obstacle_height_m,
@@ -521,9 +531,16 @@ class SLAM:
             else:
                 near_obstacles = obstacles
             if len(near_obstacles) > 0:
+                # occupied_confidence=0.30 (а не 0.7): одна камерная точка даёт
+                # log-odds ниже порога раздувания (65) — клетка становится занятой
+                # только при ПОДТВЕРЖДЕНИИ вторым совпадающим кадром. Фильтрует
+                # одиночный шум монокуляра (фантомные препятствия), реальные
+                # преграды видны стабильно и проходят. Реактивная остановка не
+                # затронута — она по облаку (возвращается ВСЕГДА), не по карте.
                 self.map.update_cells_batch(near_obstacles[:, 0],
                                             near_obstacles[:, 1],
-                                            occupied=True, confidence=0.7)
+                                            occupied=True,
+                                            confidence=occupied_confidence)
 
             # 2. Свободное пространство по лучу от робота к каждой точке глубины
             #    (НЕ только препятствие — любая depth-точка значит "до неё пусто").
